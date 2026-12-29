@@ -1,15 +1,23 @@
 name: Build spoofed manager (SukiSU Nova)
 
-# 用法：fork 本仓库 -> Actions -> 左侧 "Build spoofed manager" -> Run workflow
+# 用法：fork 本仓库 -> Actions -> 左侧 "Build spoofed manager (SukiSU Nova)" -> Run workflow
+#
+# 版本号怎么来的：manager/build.gradle.kts 里
+#   versionCode = 30000 + (git rev-list --count HEAD) + 996
+# 所以必须用「完整历史」checkout，否则 commit 数会被算成 1，版本号直接掉到 30997 甚至 26000
+# （旧版本工作流用了 --depth=1，这就是平板上显示 26000-6、一直提示升级 35000 的原因）。
+# 官方 v3.0.0 正式版（35000）的构建提交是 5a84fe4d（第 4004 个提交，30000+4004+996=35000）；
+# 注意 tag v3.0.0 指向 c60f21b9（第 4001 个提交），那个提交里的公式是 30000+count-4001=30000，
+# 所以默认 ref 用 5a84fe4d 而不是 tag。
 on:
   workflow_dispatch:
     inputs:
       upstream_ref:
-        description: "上游 tag（保持 v3.0.0 = 与你平板上已装的 LKM 对齐）"
+        description: "上游 commit/tag/分支（默认 5a84fe4d = v3.0.0 正式版 35000 的构建提交）"
         required: false
-        default: "v3.0.0"
+        default: "5a84fe4d"
       package_name:
-        description: "指定包名，如 com.mintyx.labs；留空 = 随机生成"
+        description: "指定包名前三段，如 com.mintyx.labs；留空 = 随机生成"
         required: false
         default: ""
 
@@ -31,9 +39,16 @@ jobs:
         run: |
           set -e
           REF="${{ inputs.upstream_ref }}"
-          git fetch --tags --depth=1 origin "refs/tags/${REF}:refs/tags/${REF}" || git fetch --depth=1 origin "$REF"
-          git checkout -f "$REF"
-          echo "HEAD = $(git describe --tags --always)"
+          if git rev-parse --verify --quiet "${REF}^{commit}" >/dev/null; then
+            git checkout -f "${REF}"
+          else
+            git remote add upstream https://github.com/SukiSU-Nova/SukiSU-Nova.git 2>/dev/null || true
+            git fetch --tags upstream "${REF}"
+            git checkout -f FETCH_HEAD
+          fi
+          COUNT=$(git rev-list --count HEAD)
+          echo "HEAD = $(git rev-parse --short=8 HEAD)  describe = $(git describe --tags --always --match 'v[0-9]*' 2>/dev/null || true)"
+          echo "commit count = ${COUNT}  ->  manager versionCode = $((30000 + COUNT + 996))"
 
       # 上游 kptools 源仓库改名了（ShirkNeko/SukiSU_patch -> SukiSU-Nova/SukiSU_patch），
       # 老 URL 现在 404，会让 :app:downloadKpmTools 失败。这里在 checkout 之后改回来。
@@ -87,7 +102,6 @@ jobs:
             -e "s/io\/sukisu\/nova/$w4\/$w2\/$w3/g" \
             -e "s/io_sukisu_nova/${w4}_${w2}_${w3}/g" \
             -e "s/com_sukisu_nova/${w1}_${w2}_${w3}/g" {} +
-          sed -i -e '/fun getGitDescribe(): String {/,/^    }/ s/\.trim()$/.trim() + "-spoofed"/' build.gradle.kts
           echo "package -> ${w1}.${w2}.${w3}"
 
       # 2) 打掉检测方用的固定锚点：libksud.so / cmake target / 组件类名
@@ -139,19 +153,30 @@ jobs:
           set -e
           mkdir -p manager/app/src/main/jniLibs/arm64-v8a
           curl -fL --retry 3 -o /tmp/ksud \
-            "https://github.com/SukiSU-Nova/SukiSU-Nova/releases/download/${{ inputs.upstream_ref }}/ksud-aarch64-linux-android"
+            "https://github.com/SukiSU-Nova/SukiSU-Nova/releases/download/v3.0.0/ksud-aarch64-linux-android"
           cp -f /tmp/ksud "manager/app/src/main/jniLibs/arm64-v8a/${KSUD_LIB}"
           ls -l manager/app/src/main/jniLibs/arm64-v8a/
 
-      # 5) 现场生成签名密钥
+      # 5) 签名密钥：优先用仓库 secret SPOOFED_KEYSTORE_B64（持久密钥，后续同包名可直接覆盖升级），
+      #    没有则现场生成临时密钥
       - name: Prepare keystore
         working-directory: manager
+        env:
+          KEYSTORE_B64: ${{ secrets.SPOOFED_KEYSTORE_B64 }}
         run: |
           set -e
-          keytool -genkeypair -v -keystore key.jks -alias mykey -keyalg RSA -keysize 4096 \
-            -validity 10000 -storepass android -keypass android \
-            -dname "CN=Android, OU=Android, O=Android, L=Android, ST=Android, C=US"
-          printf "%s\n" "KEYSTORE_FILE='key.jks'" "KEYSTORE_PASSWORD='android'" "KEY_ALIAS='mykey'" "KEY_PASSWORD='android'" >> gradle.properties
+          if [ -n "$KEYSTORE_B64" ]; then
+            printf '%s' "$KEYSTORE_B64" | base64 -d > key.jks
+            echo "using persistent keystore from secret SPOOFED_KEYSTORE_B64"
+          else
+            keytool -genkeypair -v -keystore key.jks -alias mykey -keyalg RSA -keysize 4096 \
+              -validity 10000 -storepass android -keypass android \
+              -dname "CN=Android, OU=Android, O=Android, L=Android, ST=Android, C=US"
+            echo "no secret, generated ephemeral keystore"
+          fi
+          # 不能带引号：带引号会让 gradle 去找名字里带单引号的 'key.jks'，找不到就回退 debug 签名
+          printf "%s\n" "KEYSTORE_FILE=key.jks" "KEYSTORE_PASSWORD=android" "KEY_ALIAS=mykey" "KEY_PASSWORD=android" >> gradle.properties
+          tail -4 gradle.properties
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -165,11 +190,15 @@ jobs:
           set -e
           APK=$(ls -1 manager/app/build/outputs/apk/release/*.apk | head -1)
           sha256sum "$APK"
-          "$ANDROID_HOME/build-tools/37.0.0/aapt2" dump badging "$APK" | head -2 || true
+          BADGING=$("$ANDROID_HOME/build-tools/37.0.0/aapt2" dump badging "$APK" | head -1)
+          echo "$BADGING"
+          echo "--- signer ---"
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs "$APK" | head -12
           {
             echo "### 构建成功"
             echo "- 包名: \`$NEWPKG\`"
             echo "- 文件: \`$(basename $APK)\`"
+            echo "- badging: \`$BADGING\`"
             echo "- sha256: \`$(sha256sum "$APK" | cut -d' ' -f1)\`"
           } >> $GITHUB_STEP_SUMMARY
 
