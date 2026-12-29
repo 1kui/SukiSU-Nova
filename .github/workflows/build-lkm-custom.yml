@@ -54,6 +54,7 @@ jobs:
       - name: Pin source ref
         run: |
           set -e
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           REF="${{ inputs.upstream_ref }}"
           if git rev-parse --verify --quiet "${REF}^{commit}" >/dev/null; then
             git checkout -f "${REF}"
