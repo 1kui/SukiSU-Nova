@@ -1,0 +1,94 @@
+name: Build LKM (kernelsu.ko) custom manager
+
+# 在 GitHub 托管 runner 上跑上游的 DDK 容器，编译 kernelsu.ko（arm64），
+# 并把 KSU_PACKAGE_NAME / KSU_EXPECTED_SIZE / KSU_EXPECTED_HASH 写进内核，
+# 让内核只认我们那个假名管理器。
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "源码 commit/tag/分支（默认 5a84fe4d = v3.0.0 正式版）"
+        required: false
+        default: "5a84fe4d"
+      kmi:
+        description: "KMI（Y700 三代 = android14-6.1）"
+        required: false
+        default: "android14-6.1"
+      package_name:
+        description: "管理器包名"
+        required: true
+      expected_size:
+        description: "管理器签名证书 DER 长度（字节）"
+        required: true
+      expected_hash:
+        description: "管理器签名证书 DER 的 SHA-256（小写 hex）"
+        required: true
+      version_code:
+        description: "KSU_VERSION（35000 = v3.0.0 正式版）"
+        required: false
+        default: "35000"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    container:
+      image: ghcr.io/ylarod/ddk-min:android14-6.1-20260828
+      options: --privileged
+    env:
+      KMI: ${{ inputs.kmi }}
+      PACKAGE_NAME: ${{ inputs.package_name }}
+      EXPECTED_SIZE: ${{ inputs.expected_size }}
+      EXPECTED_HASH: ${{ inputs.expected_hash }}
+      KSU_VERSION_CODE: ${{ inputs.version_code }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Pin source ref
+        run: |
+          set -e
+          REF="${{ inputs.upstream_ref }}"
+          if git rev-parse --verify --quiet "${REF}^{commit}" >/dev/null; then
+            git checkout -f "${REF}"
+          else
+            git remote add upstream https://github.com/SukiSU-Nova/SukiSU-Nova.git 2>/dev/null || true
+            git fetch --tags upstream "${REF}"
+            git checkout -f FETCH_HEAD
+          fi
+          echo "HEAD = $(git rev-parse --short=8 HEAD)  $(git describe --tags --always 2>/dev/null || true)"
+
+      - name: Build kernelsu.ko
+        run: |
+          set -eux
+          cd kernel
+          echo "=== Building kernelsu.ko for KMI: ${KMI} ==="
+          set -- CONFIG_KSU=m CONFIG_KPM=y CC=clang
+          set -- "$@" "KSU_PACKAGE_NAME=${PACKAGE_NAME}"
+          set -- "$@" "KSU_EXPECTED_SIZE=${EXPECTED_SIZE}"
+          set -- "$@" "KSU_EXPECTED_HASH=${EXPECTED_HASH}"
+          set -- "$@" "KSU_VERSION=${KSU_VERSION_CODE}"
+          set -- "$@" "KSU_BUILD_REF=release"
+          make "$@"
+
+          OUT_DIR="${GITHUB_WORKSPACE}/out"
+          mkdir -p "$OUT_DIR"
+          cp kernelsu.ko "${OUT_DIR}/${KMI}_kernelsu.ko"
+          ls -la "${OUT_DIR}/${KMI}_kernelsu.ko"
+          llvm-strip -d "${OUT_DIR}/${KMI}_kernelsu.ko" || true
+          echo "=== built ==="
+          ls -la "${OUT_DIR}/${KMI}_kernelsu.ko"
+          strings "${OUT_DIR}/${KMI}_kernelsu.ko" | grep -E "welcome to KernelSU|vermagic=|scmversion=" | head -5 || true
+
+      - name: Upload kernelsu.ko
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernelsu-ko
+          path: out/*_kernelsu.ko
+          retention-days: 14
